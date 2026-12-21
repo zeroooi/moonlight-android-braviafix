@@ -82,6 +82,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private static final int CR_RECOVERY_TYPE_FLUSH = 1;
     private static final int CR_RECOVERY_TYPE_RESTART = 2;
     private static final int CR_RECOVERY_TYPE_RESET = 3;
+    private static final int CR_RECOVERY_TYPE_CSD_RECONFIGURE = 4;
     private AtomicInteger codecRecoveryType = new AtomicInteger(CR_RECOVERY_TYPE_NONE);
     private final Object codecRecoveryMonitor = new Object();
 
@@ -97,6 +98,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
     private MediaFormat configuredFormat;
+    private volatile boolean decoderConfiguredWithCsd;
+    private byte[] configuredCsd0;
+    private byte[] configuredCsd1;
 
     private boolean needsBaselineSpsHack;
     private SeqParameterSet savedSps;
@@ -482,7 +486,96 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
+        attachCompatibilityCsd(videoFormat, mimeType);
+
         return videoFormat;
+    }
+
+    @SafeVarargs
+    private final byte[] joinParameterSets(ArrayList<byte[]>... parameterSetGroups) {
+        int totalLength = 0;
+        for (ArrayList<byte[]> group : parameterSetGroups) {
+            for (byte[] parameterSet : group) {
+                totalLength += parameterSet.length;
+            }
+        }
+
+        byte[] joined = new byte[totalLength];
+        int offset = 0;
+        for (ArrayList<byte[]> group : parameterSetGroups) {
+            for (byte[] parameterSet : group) {
+                System.arraycopy(parameterSet, 0, joined, offset, parameterSet.length);
+                offset += parameterSet.length;
+            }
+        }
+        return joined;
+    }
+
+    private boolean hasParameterSetsForFormat(String mimeType) {
+        if ("video/avc".equals(mimeType)) {
+            return !spsBuffers.isEmpty() && !ppsBuffers.isEmpty();
+        }
+        if ("video/hevc".equals(mimeType)) {
+            return !vpsBuffers.isEmpty() && !spsBuffers.isEmpty() && !ppsBuffers.isEmpty();
+        }
+        return false;
+    }
+
+    private byte[] pendingCsd0(String mimeType) {
+        if ("video/avc".equals(mimeType)) {
+            return joinParameterSets(spsBuffers);
+        }
+        return joinParameterSets(vpsBuffers, spsBuffers, ppsBuffers);
+    }
+
+    private byte[] pendingCsd1(String mimeType) {
+        return "video/avc".equals(mimeType) ? joinParameterSets(ppsBuffers) : null;
+    }
+
+    private void attachCompatibilityCsd(MediaFormat format, String mimeType) {
+        if (!BuildConfig.SONY_BRAVIA_DECODER_COMPAT || !hasParameterSetsForFormat(mimeType)) {
+            return;
+        }
+
+        byte[] csd0 = pendingCsd0(mimeType);
+        format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+        if ("video/avc".equals(mimeType)) {
+            format.setByteBuffer("csd-1", ByteBuffer.wrap(pendingCsd1(mimeType)));
+        }
+        LimeLog.info("Sony/MTK compatibility: attaching configure-time CSD for " + mimeType +
+                " (csd-0=" + csd0.length + " bytes" +
+                ("video/avc".equals(mimeType) ? ", csd-1=" + pendingCsd1(mimeType).length + " bytes" : "") + ")");
+    }
+
+    private byte[] copyFormatBuffer(MediaFormat format, String key) {
+        if (!format.containsKey(key)) {
+            return null;
+        }
+
+        ByteBuffer buffer = format.getByteBuffer(key).duplicate();
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        return bytes;
+    }
+
+    private String getActiveMimeType() {
+        if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
+            return "video/avc";
+        }
+        if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0) {
+            return "video/hevc";
+        }
+        return null;
+    }
+
+    private boolean pendingCsdDiffersFromConfigured() {
+        String mimeType = getActiveMimeType();
+        if (mimeType == null || !hasParameterSetsForFormat(mimeType)) {
+            return false;
+        }
+
+        return !Arrays.equals(configuredCsd0, pendingCsd0(mimeType)) ||
+                !Arrays.equals(configuredCsd1, pendingCsd1(mimeType));
     }
 
     private void configureAndStartDecoder(MediaFormat format) {
@@ -516,16 +609,28 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
 
         LimeLog.info("Configuring with format: "+format);
+        boolean hasCsdInFormat = format.containsKey("csd-0");
+        LimeLog.info("Decoder configure CSD: " + (hasCsdInFormat ? "present" : "absent") +
+                "; compatibility mode=" + BuildConfig.SONY_BRAVIA_DECODER_COMPAT);
+        byte[] formatCsd0 = copyFormatBuffer(format, "csd-0");
+        byte[] formatCsd1 = copyFormatBuffer(format, "csd-1");
 
         videoDecoder.configure(format, renderTarget.getSurface(), null, 0);
 
         configuredFormat = format;
+        decoderConfiguredWithCsd = hasCsdInFormat;
+        configuredCsd0 = formatCsd0;
+        configuredCsd1 = formatCsd1;
 
-        // After reconfiguration, we must resubmit CSD buffers
-        submittedCsd = false;
-        vpsBuffers.clear();
-        spsBuffers.clear();
-        ppsBuffers.clear();
+        // The compatibility path supplies CSD during configure and retains the parameter sets
+        // until the next IDR so that later codec restarts can use them too.
+        submittedCsd = hasCsdInFormat;
+        if (!BuildConfig.SONY_BRAVIA_DECODER_COMPAT) {
+            // After reconfiguration, we must resubmit CSD buffers
+            vpsBuffers.clear();
+            spsBuffers.clear();
+            ppsBuffers.clear();
+        }
 
         // This will contain the actual accepted input format attributes
         inputFormat = videoDecoder.getInputFormat();
@@ -638,13 +743,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         adaptivePlayback = MediaCodecHelper.decoderSupportsAdaptivePlayback(selectedDecoderInfo, mimeType);
         fusedIdrFrame = MediaCodecHelper.decoderSupportsFusedIdrFrame(selectedDecoderInfo, mimeType);
 
+        LimeLog.info("Decoder configuration: codec=" + selectedDecoderInfo.getName() +
+                ", Sony/MTK compatibility=" + BuildConfig.SONY_BRAVIA_DECODER_COMPAT +
+                ", low-latency MediaFormat parameters=" + (BuildConfig.SONY_BRAVIA_DECODER_COMPAT ? "disabled" : "enabled"));
+
         for (int tryNumber = 0;; tryNumber++) {
             LimeLog.info("Decoder configuration try: "+tryNumber);
 
             MediaFormat mediaFormat = createBaseMediaFormat(mimeType);
 
             // This will try low latency options until we find one that works (or we give up).
-            boolean newFormat = MediaCodecHelper.setDecoderLowLatencyOptions(mediaFormat, selectedDecoderInfo, tryNumber);
+            boolean newFormat = !BuildConfig.SONY_BRAVIA_DECODER_COMPAT &&
+                    MediaCodecHelper.setDecoderLowLatencyOptions(mediaFormat, selectedDecoderInfo, tryNumber);
 
             // Throw the underlying codec exception on the last attempt if the caller requested it
             if (tryConfigureDecoder(selectedDecoderInfo, mediaFormat, !newFormat && throwOnCodecError)) {
@@ -726,9 +836,43 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 }
 
                 // We don't count flushes as codec recovery attempts
-                if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
+                if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE &&
+                        codecRecoveryType.get() != CR_RECOVERY_TYPE_CSD_RECONFIGURE) {
                     codecRecoveryAttempts++;
                     LimeLog.info("Codec recovery attempt: "+codecRecoveryAttempts);
+                }
+
+                if (codecRecoveryType.get() == CR_RECOVERY_TYPE_CSD_RECONFIGURE) {
+                    LimeLog.info("Recreating decoder with SPS/PPS CSD before configure");
+                    videoDecoder.release();
+                    videoDecoder = null;
+                    try {
+                        int err = initializeDecoder(true);
+                        if (err != 0) {
+                            throw new IllegalStateException("CSD decoder reconfiguration failed: " + err);
+                        }
+                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    } catch (IllegalArgumentException e) {
+                        e.printStackTrace();
+
+                        // Our Surface is probably invalid, so just stop
+                        stopping = true;
+                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    } catch (IllegalStateException e) {
+                        if (!reportedCrash) {
+                            reportedCrash = true;
+                            crashListener.notifyCrash(e);
+                        }
+                        stopping = true;
+                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    } catch (RuntimeException e) {
+                        if (!reportedCrash) {
+                            reportedCrash = true;
+                            crashListener.notifyCrash(e);
+                        }
+                        stopping = true;
+                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    }
                 }
 
                 // For "recoverable" exceptions, we can just stop, reconfigure, and restart.
@@ -1585,9 +1729,34 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 return MoonBridge.DR_OK;
             }
             else if ((videoFormat & (MoonBridge.VIDEO_FORMAT_MASK_H264 | MoonBridge.VIDEO_FORMAT_MASK_H265)) != 0) {
+                if (BuildConfig.SONY_BRAVIA_DECODER_COMPAT) {
+                    String mimeType = getActiveMimeType();
+                    if (mimeType != null && hasParameterSetsForFormat(mimeType) && pendingCsdDiffersFromConfigured()) {
+                        LimeLog.info("Sony/MTK compatibility: complete parameter sets changed for " + mimeType +
+                                "; pausing codec threads and reconfiguring with CSD");
+
+                        // The renderer thread also owns MediaCodec calls, so use the existing
+                        // recovery barrier to stop all codec users before recreating it.
+                        while (!stopping && pendingCsdDiffersFromConfigured()) {
+                            if (codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_CSD_RECONFIGURE)) {
+                                LimeLog.info("Starting configure-time CSD decoder reconfiguration");
+                            }
+                            doCodecRecoveryIfRequired(CR_FLAG_INPUT_THREAD);
+                        }
+
+                        if (stopping) {
+                            return MoonBridge.DR_OK;
+                        }
+                        if (pendingCsdDiffersFromConfigured()) {
+                            LimeLog.warning("CSD reconfiguration did not apply the current parameter sets; requesting IDR");
+                            return MoonBridge.DR_NEED_IDR;
+                        }
+                    }
+                }
+
                 // If this is the first CSD blob or we aren't supporting fused IDR frames, we will
                 // submit the CSD blob in a separate input buffer for each IDR frame.
-                if (!submittedCsd || !fusedIdrFrame) {
+                if (!decoderConfiguredWithCsd && (!submittedCsd || !fusedIdrFrame)) {
                     if (!fetchNextInputBuffer()) {
                         return MoonBridge.DR_NEED_IDR;
                     }
