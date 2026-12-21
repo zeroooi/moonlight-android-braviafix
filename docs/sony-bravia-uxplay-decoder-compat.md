@@ -32,7 +32,9 @@
 
 ## 构建结果
 
-工作流在推送到 `fix/sony-bravia-uxplay-decoder` 后自动运行，也支持手动触发。构建步骤会解析 APK 的 package metadata、验证 APK 签名结构，并检查 APK 中的 native library 目录只有 `armeabi-v7a`。Run URL、commit SHA、APK 路径和体积写入该次 Actions run summary。最终实验的实际 run 状态和 artifact 详情随本变更提交后的 GitHub Actions 结果记录在当前聊天中。
+工作流在推送到 `fix/sony-bravia-uxplay-decoder` 后自动运行，也支持手动触发。runner 直接使用 `/usr/local/lib/android/sdk` 中预装的 command-line tools，并安装 `platforms;android-37.0`、`build-tools;37.0.0` 和 `ndk;30.0.16248370`。构建步骤会解析 APK 的 package metadata、验证 APK 签名，并检查 APK 中的 native library 目录只有 `armeabi-v7a`。
+
+实测构建成功。Run [50854371291](https://github.com/zeroooi/moonlight-android/actions/runs/50854371291) 对应代码提交 `a2dea8a3ee2e8b4adc60ba1e1d1a4229b7c836ba`，结论为 `success`。Artifact [sony-bravia-uxplay-nonroot-debug-armv7a](https://github.com/zeroooi/moonlight-android/actions/runs/50854371291/artifacts/17460777437)（ID `17460777437`）的 ZIP 为 6,395,070 bytes，内含 `app-nonRoot-debug.apk`，大小 6,836,436 bytes，SHA-256 为 `c57666afbf380aa0be844430cf6153d074bb7721f260670322b286a3d91c95f3`。`aapt` 和 `apksigner` 验证结果为 package `com.limelight.debug`、versionName `12.2`、versionCode `315`、minSdk `21`、targetSdk `36`、compileSdk `37`，native-code 只有 `armeabi-v7a`，APK `lib/` 目录也只有 `lib/armeabi-v7a`。v1/v2 调试签名均通过验证，证书 DN 为 `CN=Android Debug`。Run summary 还记录了 run URL、代码 commit、APK 路径和大小。
 
 本地等价构建命令如下：
 
