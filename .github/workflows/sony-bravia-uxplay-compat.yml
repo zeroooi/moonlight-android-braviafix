@@ -12,7 +12,10 @@ permissions:
 jobs:
   build:
     name: Build nonRoot debug APK (armeabi-v7a)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository and submodules
@@ -26,11 +29,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and NDK
-        uses: android-actions/setup-android@v3
-
       - name: Install required Android SDK packages
-        run: sdkmanager 'platforms;android-37' 'ndk;30.0.16248370'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+
+          set +o pipefail
+          yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses
+          set -o pipefail
+
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-37' 'ndk;30.0.16248370'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
