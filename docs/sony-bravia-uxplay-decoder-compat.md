@@ -1,4 +1,4 @@
-# Sony BRAVIA 解码兼容性实验
+# Sony BRAVIA 解码兼容性记录（BraviaFix）
 
 ## 目标与已知背景
 
@@ -6,7 +6,7 @@
 
 已观察到 Steam Link 1.4.9 在该电视上播放 H.264 和 HEVC 时黑屏但鼠标可见，logcat 记录了 `c2.mtk.avc.decoder` / `c2.mtk.hevc.decoder`、low-latency 启用以及解码器反复重建。MiracastReceiver 也有输入队列满和丢帧现象。MX Player 使用普通文件播放可正常出画，说明本实验重点是流式解码配置与参数集时序。
 
-本实验检验一个具体假设：MTK 解码器在 Moonlight 现有配置和运行期 CSD 提交方式下没有正常出画，而 UXPlay 的 configure-time CSD 方式能改善兼容性。它尚未在目标电视上验收，不能视为已证明的根因或修复结论。
+本修复检验一个具体假设：MTK 解码器在 Moonlight 现有配置和运行期 CSD 提交方式下没有正常出画，而 UXPlay 的 configure-time CSD 方式能改善兼容性。2026-12-22 用户确认，使用本分支构建的 APK 已在目标电视上成功连接 PC 并显示串流画面，不再黑屏。下文记录源码对照、修改、构建与设备验证过程。
 
 ## 参考项目
 
@@ -34,7 +34,7 @@
 
 工作流在推送到 `fix/sony-bravia-uxplay-decoder` 后自动运行，也支持手动触发。runner 直接使用 `/usr/local/lib/android/sdk` 中预装的 command-line tools，并安装 `platforms;android-37.0`、`build-tools;37.0.0` 和 `ndk;30.0.16248370`。构建步骤会解析 APK 的 package metadata、验证 APK 签名，并检查 APK 中的 native library 目录只有 `armeabi-v7a`。
 
-实测构建成功。Run [50854371291](https://github.com/zeroooi/moonlight-android/actions/runs/50854371291) 对应代码提交 `a2dea8a3ee2e8b4adc60ba1e1d1a4229b7c836ba`，结论为 `success`。Artifact [sony-bravia-uxplay-nonroot-debug-armv7a](https://github.com/zeroooi/moonlight-android/actions/runs/50854371291/artifacts/17460777437)（ID `17460777437`）的 ZIP 为 6,395,070 bytes，内含 `app-nonRoot-debug.apk`，大小 6,836,436 bytes，SHA-256 为 `c57666afbf380aa0be844430cf6153d074bb7721f260670322b286a3d91c95f3`。`aapt` 和 `apksigner` 验证结果为 package `com.limelight.debug`、versionName `12.2`、versionCode `315`、minSdk `21`、targetSdk `36`、compileSdk `37`，native-code 只有 `armeabi-v7a`，APK `lib/` 目录也只有 `lib/armeabi-v7a`。v1/v2 调试签名均通过验证，证书 DN 为 `CN=Android Debug`。Run summary 还记录了 run URL、代码 commit、APK 路径和大小。
+实测构建成功。Run [50854371291](https://github.com/zeroooi/moonlight-android-braviafix/actions/runs/50854371291) 对应代码提交 `a2dea8a3ee2e8b4adc60ba1e1d1a4229b7c836ba`，结论为 `success`。Artifact [sony-bravia-uxplay-nonroot-debug-armv7a](https://github.com/zeroooi/moonlight-android-braviafix/actions/runs/50854371291/artifacts/17460777437)（ID `17460777437`）的 ZIP 为 6,395,070 bytes，内含 `app-nonRoot-debug.apk`，大小 6,836,436 bytes，SHA-256 为 `c57666afbf380aa0be844430cf6153d074bb7721f260670322b286a3d91c95f3`。`aapt` 和 `apksigner` 验证结果为 package `com.limelight.debug`、versionName `12.2`、versionCode `315`、minSdk `21`、targetSdk `36`、compileSdk `37`，native-code 只有 `armeabi-v7a`，APK `lib/` 目录也只有 `lib/armeabi-v7a`。v1/v2 调试签名均通过验证，证书 DN 为 `CN=Android Debug`。Run summary 还记录了 run URL、代码 commit、APK 路径和大小。
 
 本地等价构建命令如下：
 
@@ -67,9 +67,15 @@ adb logcat -v time | grep -E 'Sony/MTK compatibility|Decoder configuration|Decod
 
 预期日志应说明实际 decoder 名称、兼容模式启用、低延迟 MediaFormat 参数关闭、首次 configure 未携带 CSD，以及收到完整参数集后以 CSD 重建并 configure。HEVC 应显示单个 `csd-0`，H.264 应显示 `csd-0` 和 `csd-1`。测试结束请保留完整日志和 Moonlight stream 设置，方便与关闭兼容模式的构建对照。
 
+## 设备实测结果
+
+2026-12-22，已将本构建（`com.limelight.debug`，`armeabi-v7a`）安装到目标电视，并成功连接 PC 显示串流画面，黑屏问题消失。实测设备为 Sony BRAVIA K-85XR70（国行 BRAVIA 4K AE2），Android 14（API 34），仅 32 位 `armeabi-v7a`。
+
+这是用户确认的设备端验证结果；H.264 与 HEVC、不同分辨率/码率的组合、音频、输入延迟及长时间稳定性尚未逐项系统测量。
+
 ## 已知限制
 
-- 目标电视尚未由本实验环境操作或安装 APK，实际画面与延迟结果仍待主会话验收。
+- 仅在一台目标型号（Sony BRAVIA K-85XR70）上实测成功；其他索尼型号、固件或厂商设备尚未验证。
 - 当前 build workflow 只构建 `armeabi-v7a` debug APK。它适合手动侧载，不是商店发布包，也没有为 Play Store 签名。
 - configure-time CSD 的数据来自 Moonlight 当前流的 IDR 参数集。编码格式、主机端编码设置或具体 MTK 固件差异仍可能影响结果。
 - 该实验不会修改视频传输协议、游戏手柄/USB 输入、Surface 渲染目标或网络设置。
